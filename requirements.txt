@@ -1,2 +1,4 @@
 aiohttp
 telethon
+edge-tts
+imageio-ffmpeg
