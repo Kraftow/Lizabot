@@ -46,6 +46,8 @@ async def ask_llm(messages: list) -> str:
             timeout=aiohttp.ClientTimeout(total=40),
         ) as r:
             data = await r.json()
+            if r.status != 200:
+                raise RuntimeError(f"Groq {r.status}: {data}")
             return data["choices"][0]["message"]["content"].strip()
 
 
@@ -78,7 +80,8 @@ async def chat(m: Message):
     await asyncio.sleep(random.uniform(1, 3))
     try:
         reply = await ask_llm(h)
-    except Exception:
+    except Exception as e:
+        print("LLM ERROR:", repr(e), flush=True)
         await m.answer("сеть глючит, напиши ещё раз")
         return
 
