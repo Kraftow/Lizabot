@@ -9,7 +9,7 @@ from aiogram.types import Message
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 GROQ_API_KEY = os.environ["GROQ_API_KEY"]
-MODEL = os.getenv("MODEL", "llama-3.1-8b-instant")
+MODEL = os.getenv("MODEL", "")  # пусто = выбрать автоматически из доступных
 OWNER_ID = int(os.getenv("OWNER_ID", "0"))  # 0 = отвечать всем
 NAME = os.getenv("GIRL_NAME", "Алина")
 PORT = int(os.getenv("PORT", "10000"))
@@ -32,17 +32,65 @@ bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
 
 
+PREFERRED = [
+    "openai/gpt-oss-20b",
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
+    "openai/gpt-oss-120b",
+    "qwen/qwen3-32b",
+    "gemma2-9b-it",
+]
+BAD_WORDS = ("whisper", "tts", "guard", "compound", "embed", "safeguard", "orpheus")
+_model_cache = {"name": None}
+
+
+async def pick_model() -> str:
+    if _model_cache["name"]:
+        return _model_cache["name"]
+    async with aiohttp.ClientSession() as s:
+        async with s.get(
+            "https://api.groq.com/openai/v1/models",
+            headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+        ) as r:
+            data = await r.json()
+            if r.status != 200:
+                raise RuntimeError(f"Groq models {r.status}: {data}")
+    ids = [m["id"] for m in data.get("data", [])]
+    print("GROQ MODELS:", ids, flush=True)
+    chosen = None
+    if MODEL and MODEL in ids:
+        chosen = MODEL
+    if not chosen:
+        for p in PREFERRED:
+            if p in ids:
+                chosen = p
+                break
+    if not chosen:
+        chat = [i for i in ids if not any(w in i.lower() for w in BAD_WORDS)]
+        if not chat:
+            raise RuntimeError("Нет доступных чат-моделей у этого ключа Groq")
+        chosen = chat[0]
+    print("USING MODEL:", chosen, flush=True)
+    _model_cache["name"] = chosen
+    return chosen
+
+
 async def ask_llm(messages: list) -> str:
+    model = await pick_model()
+    payload = {
+        "model": model,
+        "messages": [{"role": "system", "content": SYSTEM_PROMPT}] + messages,
+        "temperature": 0.9,
+        "max_tokens": 400,
+    }
+    if "gpt-oss" in model:
+        payload["reasoning_effort"] = "low"
+        payload["include_reasoning"] = False
     async with aiohttp.ClientSession() as s:
         async with s.post(
             "https://api.groq.com/openai/v1/chat/completions",
             headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
-            json={
-                "model": MODEL,
-                "messages": [{"role": "system", "content": SYSTEM_PROMPT}] + messages,
-                "temperature": 0.9,
-                "max_tokens": 200,
-            },
+            json=payload,
             timeout=aiohttp.ClientTimeout(total=40),
         ) as r:
             data = await r.json()
