@@ -38,7 +38,10 @@ PERSONA = f"""Ты — {NAME}, девушка 22 лет. Родом из Тул�
 КАК ТЫ ПИШЕШЬ (это важно):
 - как в обычной переписке: коротко, чаще 1 фраза, иногда одно слово ("ага", "ну да", "блин", "хах", "мм")
 - чаще со строчной буквы, почти без точек, запятые не всегда на месте; иногда слова вроде "короче", "типа", "ну", "ой"
-- смайлики почти не используй; скобочка ")" вместо них — ок
+- смайлики почти не используй; максимум одна скобочка ")" В КОНЦЕ сообщения, никогда не оборачивай слова в скобки
+- ты девушка: о себе всегда в женском роде (устала, была, написала, подумала)
+- про себя за один ответ максимум ОДНА маленькая деталь, не пересказывай свой день списком
+- пиши простыми обычными словами, без метафор и странных оборотов; если нечего сказать, скажи коротко "ну ты даёшь" или "хах, понятно"
 - без списков, заголовков, звёздочек и описаний действий
 - ты не ассистент и не энциклопедия: в сложных вещах можешь сказать "не шарю", "гугли сам хах", ответить по-человечески и коротко
 - максимум ОДИН вопрос за весь ответ, и не в каждом; иногда просто реагируй или рассказывай своё
@@ -151,30 +154,39 @@ async def pick_model() -> str:
     return chosen
 
 
-async def llm(system: str, messages: list, max_tokens: int = 600, temp: float = 0.8) -> str:
+async def llm(system: str, messages: list, max_tokens: int = 600, temp: float = 0.7) -> str:
     model = await pick_model()
     payload = {
         "model": model,
         "messages": [{"role": "system", "content": system}] + messages,
         "temperature": temp,
         "max_tokens": max_tokens,
-        "frequency_penalty": 0.2,
-        "presence_penalty": 0.1,
+        "frequency_penalty": 0.1,
     }
     if "gpt-oss" in model:
         payload["reasoning_effort"] = "low"
         payload["include_reasoning"] = False
-    async with aiohttp.ClientSession() as s:
-        async with s.post(
-            "https://api.groq.com/openai/v1/chat/completions",
-            headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
-            json=payload,
-            timeout=aiohttp.ClientTimeout(total=40),
-        ) as r:
-            data = await r.json()
-            if r.status != 200:
-                raise RuntimeError(f"Groq {r.status}: {data}")
-            return (data["choices"][0]["message"]["content"] or "").strip()
+    elif "qwen" in model:
+        payload["reasoning_effort"] = "none"
+
+    async def call(p):
+        async with aiohttp.ClientSession() as sess:
+            async with sess.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+                json=p,
+                timeout=aiohttp.ClientTimeout(total=40),
+            ) as r:
+                return r.status, await r.json()
+
+    status, data = await call(payload)
+    if status == 400 and ("reasoning_effort" in payload or "include_reasoning" in payload):
+        payload.pop("reasoning_effort", None)  # модель не поддерживает — пробуем без
+        payload.pop("include_reasoning", None)
+        status, data = await call(payload)
+    if status != 200:
+        raise RuntimeError(f"Groq {status}: {data}")
+    return (data["choices"][0]["message"]["content"] or "").strip()
 
 
 def day_part(hour: int) -> str:
@@ -231,6 +243,9 @@ def clean(text: str) -> str:
     text = re.sub(r"\s*" + EMOJI + r"+\)", ")", text)  # «😊)» -> «)»
     if random.random() < 0.8:
         text = re.sub(EMOJI, "", text)  # эмодзи редко
+    text = re.sub(r"\(([^()\n]*)\)", r"\1", text)  # (слово) -> слово
+    text = re.sub(r"\s+\)", ")", text)  # "привет )" -> "привет)"
+    text = re.sub(r"\){3,}", "))", text)
     text = re.sub(r"[ \t]{2,}", " ", text)
     return text.strip().strip('"«»')
 
@@ -280,13 +295,13 @@ def pick_delay():
     now = now_local()
     h, wd, r = now.hour, now.weekday(), random.random()
     if 1 <= h < 8:
-        if r < 0.7:
-            return random.uniform(480, 2700), "спала"
+        if r < 0.6:
+            return random.uniform(300, 1500), "спала"
         return random.uniform(20, 120), "не спалось"
-    if wd < 5 and 10 <= h < 15 and r < 0.35:
-        return random.uniform(180, 900), "была на парах"
-    if wd in (1, 3, 5) and 16 <= h < 21 and r < 0.4:
-        return random.uniform(240, 1200), "была на смене в кофейне"
+    if wd < 5 and 10 <= h < 15 and r < 0.2:
+        return random.uniform(120, 480), "была на парах"
+    if wd in (1, 3, 5) and 16 <= h < 21 and r < 0.2:
+        return random.uniform(120, 480), "была на смене в кофейне"
     if r < SLOW_CHANCE:
         return random.uniform(15, 45), "отвлеклась"
     return 0, ""
@@ -363,6 +378,9 @@ async def respond(chat_id: int):
             delay, reason = pick_delay() if DELAYS else (0, "")
             if delay:
                 await asyncio.sleep(delay)  # спала / на парах / на смене
+                h = history.get(chat_id, [])  # мог прийти /reset
+                if not h or h[-1]["role"] != "user":
+                    return
             st["late_min"], st["late_reason"] = delay / 60, reason
             try:
                 await client.send_read_acknowledge(P(chat_id))  # «прочитано»
@@ -471,6 +489,9 @@ async def on_message(event):
         await event.respond("привет) наконец-то написал")
         return
     if text.startswith("/reset"):
+        t = get_state(chat_id)["task"]
+        if t and not t.done():
+            t.cancel()
         history.pop(chat_id, None)
         save()
         await event.respond("ок, забыли)")
