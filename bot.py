@@ -62,6 +62,11 @@ history: dict[int, list] = {}
 facts: dict[int, str] = {}
 states: dict[int, dict] = {}
 client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
+peers: dict[int, object] = {}  # кэш собеседника (нужен access_hash)
+
+
+def P(chat_id: int):
+    return peers.get(chat_id, chat_id)
 
 
 # ---------- хранение ----------
@@ -206,16 +211,16 @@ def make_typo(text: str):
 
 
 async def type_and_send(chat_id: int, text: str):
-    async with client.action(chat_id, "typing"):
+    async with client.action(P(chat_id), "typing"):
         await asyncio.sleep(min(0.06 * len(text) + random.uniform(0.5, 1.4), 7))
     typo = make_typo(text) if random.random() < 0.05 else None
     if typo:
-        await client.send_message(chat_id, typo[0])
-        async with client.action(chat_id, "typing"):
+        await client.send_message(P(chat_id), typo[0])
+        async with client.action(P(chat_id), "typing"):
             await asyncio.sleep(random.uniform(0.8, 1.8))
-        await client.send_message(chat_id, "*" + typo[1])
+        await client.send_message(P(chat_id), "*" + typo[1])
     else:
-        await client.send_message(chat_id, text)
+        await client.send_message(P(chat_id), text)
 
 
 # ---------- память о собеседнике ----------
@@ -249,7 +254,7 @@ async def respond(chat_id: int):
     except asyncio.CancelledError:
         return
     try:
-        await client.send_read_acknowledge(chat_id)  # «прочитано»
+        await client.send_read_acknowledge(P(chat_id))  # «прочитано»
     except Exception:
         pass
     async with st["lock"]:
@@ -276,7 +281,7 @@ async def respond(chat_id: int):
                 asyncio.create_task(update_facts(chat_id))
         except Exception as e:
             print("LLM ERROR:", repr(e), flush=True)
-            await client.send_message(chat_id, "сеть глючит, напиши ещё раз")
+            await client.send_message(P(chat_id), "сеть глючит, напиши ещё раз")
         finally:
             st["busy"] = False
 
@@ -287,6 +292,7 @@ async def on_message(event):
     if not event.is_private or event.sender_id != OWNER_ID:
         return
     chat_id = event.chat_id
+    peers[chat_id] = await event.get_input_chat()
     text = (event.raw_text or "").strip()
     if not text:
         return
