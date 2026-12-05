@@ -7,18 +7,19 @@ TOKEN = os.getenv('BOT_TOKEN')   # токен бота
 
 # ----------------------------------------------------------------------
 # Было:
-# admin_own = [123456789, 987654321]   # ID разрешённых пользователей
+# admin_own = [123456789, 987654321]   # список разрешённых ID
 #
-# async def some_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+# async def restricted(update: Update, context: ContextTypes.DEFAULT_TYPE):
 #     if update.effective_user.id not in admin_own:
 #         return await update.message.reply_text("Недоступно")
-#     # … логика команды …
+#     # … остальная логика …
 # ----------------------------------------------------------------------
-# Убрано: теперь команда доступна всем
+# Убрано: теперь команда доступна всем пользователям
 
-async def some_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Команда, доступная всем пользователям."""
-    await update.message.reply_text("Эта команда теперь открыта для всех!")
+async def restricted(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Команда, которая раньше была ограничена, теперь открыта для всех."""
+    # Оставляем прежнюю бизнес‑логику без проверки прав
+    await update.message.reply_text("Эта команда теперь доступна каждому!")
 
 # ----------------------------------------------------------------------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -30,7 +31,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 def main() -> None:
     app = ApplicationBuilder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("some", some_command))   # открытая команда
+    app.add_handler(CommandHandler("restricted", restricted))   # прежнее название команды
     print("🤖 Бот запущен")
     app.run_polling()
 
