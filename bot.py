@@ -18,7 +18,8 @@ API_ID = int(os.environ["API_ID"])  # с my.telegram.org
 API_HASH = os.environ["API_HASH"]
 SESSION_STRING = os.environ["SESSION_STRING"]  # из Colab
 GROQ_API_KEY = os.environ["GROQ_API_KEY"]
-OWNER_ID = int(os.environ["OWNER_ID"])  # отвечаем ТОЛЬКО этому человеку (обязательно)
+# отвечаем ТОЛЬКО этим людям; один ID или несколько через запятую (обязательно)
+OWNER_IDS = {int(x) for x in re.split(r"[,\s]+", os.environ["OWNER_ID"]) if x}
 MODEL = os.getenv("MODEL", "")  # пусто = выбрать автоматически
 NAME = os.getenv("GIRL_NAME", "Лиза")
 TZ = os.getenv("TZ_NAME", "Europe/Moscow")
@@ -85,6 +86,11 @@ client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
 
 def P(chat_id: int):
     return peers.get(chat_id, chat_id)
+
+
+def M(chat_id: int) -> dict:
+    """Служебные времена для конкретного собеседника."""
+    return meta.setdefault(str(chat_id), {})
 
 
 def now_local() -> datetime.datetime:
@@ -400,7 +406,7 @@ async def respond(chat_id: int):
             save()
             for p in parts:
                 await type_and_send(chat_id, p)
-            meta["last_ts"] = time.time()
+            M(chat_id)["last_ts"] = time.time()
             save()
             st["count"] += 1
             if st["count"] % 12 == 0:
@@ -413,8 +419,8 @@ async def respond(chat_id: int):
 
 
 # ---------- она иногда пишет первой ----------
-async def maybe_initiate():
-    chat_id = OWNER_ID
+async def maybe_initiate(chat_id: int):
+    m = M(chat_id)
     if chat_id not in peers:
         return
     hist = history.get(chat_id)
@@ -427,15 +433,15 @@ async def maybe_initiate():
     if not (10 <= now.hour < 23):
         return
     ts = time.time()
-    silence_h = (ts - meta.get("last_ts", 0)) / 3600
+    silence_h = (ts - m.get("last_ts", 0)) / 3600
     if silence_h < 4:
         return
-    if meta.get("last_pro_ts", 0) > meta.get("last_user_ts", 0):
+    if m.get("last_pro_ts", 0) > m.get("last_user_ts", 0):
         return  # её прошлое сообщение осталось без ответа — не донимаем
     today = str(now.date())
-    if meta.get("pro_day") != today:
-        meta["pro_day"], meta["pro_count"] = today, 0
-    if meta["pro_count"] >= 2 or ts - meta.get("last_pro_ts", 0) < 5 * 3600:
+    if m.get("pro_day") != today:
+        m["pro_day"], m["pro_count"] = today, 0
+    if m["pro_count"] >= 2 or ts - m.get("last_pro_ts", 0) < 5 * 3600:
         return
     if random.random() > 0.3:
         return
@@ -457,8 +463,8 @@ async def maybe_initiate():
             del hist[:-60]
             for p in parts:
                 await type_and_send(chat_id, p)
-            meta["last_ts"] = meta["last_pro_ts"] = time.time()
-            meta["pro_count"] += 1
+            m["last_ts"] = m["last_pro_ts"] = time.time()
+            m["pro_count"] += 1
             save()
         except Exception as e:
             print("PROACTIVE ERROR:", repr(e), flush=True)
@@ -470,7 +476,8 @@ async def proactive_loop():
     while True:
         await asyncio.sleep(random.uniform(480, 720))
         try:
-            await maybe_initiate()
+            for cid in list(OWNER_IDS):
+                await maybe_initiate(cid)
         except Exception as e:
             print("PROACTIVE LOOP ERROR:", repr(e), flush=True)
 
@@ -478,7 +485,7 @@ async def proactive_loop():
 @client.on(events.NewMessage(incoming=True))
 async def on_message(event):
     # только личка и только владелец — остальным аккаунт не отвечает
-    if not event.is_private or event.sender_id != OWNER_ID:
+    if not event.is_private or event.sender_id not in OWNER_IDS:
         return
     chat_id = event.chat_id
     peers[chat_id] = await event.get_input_chat()
@@ -507,8 +514,8 @@ async def on_message(event):
     ts = time.time()
     pending = st["task"] is not None and not st["task"].done()
     if not pending:
-        st["gap_h"] = (ts - meta.get("last_ts", ts)) / 3600
-    meta["last_user_ts"] = meta["last_ts"] = ts
+        st["gap_h"] = (ts - M(chat_id).get("last_ts", ts)) / 3600
+    M(chat_id)["last_user_ts"] = M(chat_id)["last_ts"] = ts
 
     h = history.setdefault(chat_id, [])
     h.append({"role": "user", "content": text})
@@ -561,9 +568,13 @@ async def main():
     print("USERBOT STARTED", flush=True)
     try:
         await client.get_dialogs()  # подтянуть access_hash собеседника
-        peers[OWNER_ID] = await client.get_input_entity(OWNER_ID)
     except Exception as e:
-        print("PEER WARN:", repr(e), flush=True)
+        print("DIALOGS WARN:", repr(e), flush=True)
+    for cid in OWNER_IDS:
+        try:
+            peers[cid] = await client.get_input_entity(cid)
+        except Exception as e:
+            print("PEER WARN:", cid, repr(e), flush=True)
     if PROACTIVE:
         asyncio.create_task(proactive_loop())
     await client.run_until_disconnected()
