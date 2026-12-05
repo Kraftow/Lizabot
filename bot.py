@@ -751,8 +751,8 @@ async def proactive_loop():
 
 @client.on(events.NewMessage(incoming=True))
 async def on_message(event):
-    # только личка и только владелец — остальным аккаунт не отвечает
-    if not event.is_private or event.sender_id not in OWNER_IDS:
+    # только личка
+    if not event.is_private:
         return
     chat_id = event.chat_id
     peers[chat_id] = await event.get_input_chat()
