@@ -1,4 +1,6 @@
 aiohttp
 telethon
-edge-tts
+edge-tts>=7.2.0
+gTTS
 imageio-ffmpeg
+tzdata
