@@ -8,14 +8,15 @@ from zoneinfo import ZoneInfo
 
 import aiohttp
 from aiohttp import web
-from aiogram import Bot, Dispatcher, F
-from aiogram.filters import CommandStart, Command
-from aiogram.types import Message
+from telethon import TelegramClient, events
+from telethon.sessions import StringSession
 
-BOT_TOKEN = os.environ["BOT_TOKEN"]
+API_ID = int(os.environ["API_ID"])  # с my.telegram.org
+API_HASH = os.environ["API_HASH"]
+SESSION_STRING = os.environ["SESSION_STRING"]  # из gen_session.py
 GROQ_API_KEY = os.environ["GROQ_API_KEY"]
 MODEL = os.getenv("MODEL", "")  # пусто = выбрать автоматически
-OWNER_ID = int(os.getenv("OWNER_ID", "0"))  # 0 = отвечать всем
+OWNER_ID = int(os.environ["OWNER_ID"])  # отвечаем ТОЛЬКО этому человеку (обязательно)
 NAME = os.getenv("GIRL_NAME", "Лиза")
 TZ = os.getenv("TZ_NAME", "Europe/Moscow")
 SLOW_CHANCE = float(os.getenv("SLOW_CHANCE", "0.07"))  # шанс «была занята»
@@ -60,8 +61,7 @@ WEEKDAYS = ["понедельник", "вторник", "среда", "четв�
 history: dict[int, list] = {}
 facts: dict[int, str] = {}
 states: dict[int, dict] = {}
-bot = Bot(BOT_TOKEN)
-dp = Dispatcher()
+client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
 
 
 # ---------- хранение ----------
@@ -206,16 +206,16 @@ def make_typo(text: str):
 
 
 async def type_and_send(chat_id: int, text: str):
-    await bot.send_chat_action(chat_id, "typing")
-    await asyncio.sleep(min(0.06 * len(text) + random.uniform(0.5, 1.4), 7))
+    async with client.action(chat_id, "typing"):
+        await asyncio.sleep(min(0.06 * len(text) + random.uniform(0.5, 1.4), 7))
     typo = make_typo(text) if random.random() < 0.05 else None
     if typo:
-        await bot.send_message(chat_id, typo[0])
-        await bot.send_chat_action(chat_id, "typing")
-        await asyncio.sleep(random.uniform(0.8, 1.8))
-        await bot.send_message(chat_id, "*" + typo[1])
+        await client.send_message(chat_id, typo[0])
+        async with client.action(chat_id, "typing"):
+            await asyncio.sleep(random.uniform(0.8, 1.8))
+        await client.send_message(chat_id, "*" + typo[1])
     else:
-        await bot.send_message(chat_id, text)
+        await client.send_message(chat_id, text)
 
 
 # ---------- память о собеседнике ----------
@@ -242,16 +242,16 @@ def get_state(chat_id: int) -> dict:
     return states.setdefault(chat_id, {"task": None, "busy": False, "lock": asyncio.Lock(), "count": 0})
 
 
-def allowed(m: Message) -> bool:
-    return OWNER_ID == 0 or m.from_user.id == OWNER_ID
-
-
 async def respond(chat_id: int):
     st = get_state(chat_id)
     try:
         await asyncio.sleep(random.uniform(2.5, 5))  # ждём, вдруг он допишет
     except asyncio.CancelledError:
         return
+    try:
+        await client.send_read_acknowledge(chat_id)  # «прочитано»
+    except Exception:
+        pass
     async with st["lock"]:
         st["busy"] = True
         try:
@@ -276,43 +276,41 @@ async def respond(chat_id: int):
                 asyncio.create_task(update_facts(chat_id))
         except Exception as e:
             print("LLM ERROR:", repr(e), flush=True)
-            await bot.send_message(chat_id, "сеть глючит, напиши ещё раз")
+            await client.send_message(chat_id, "сеть глючит, напиши ещё раз")
         finally:
             st["busy"] = False
 
 
-@dp.message(CommandStart())
-async def start(m: Message):
-    if allowed(m):
-        await m.answer("привет) наконец-то написал")
-
-
-@dp.message(Command("reset"))
-async def reset(m: Message):
-    if allowed(m):
-        history.pop(m.chat.id, None)
-        save()
-        await m.answer("ок, забыли)")
-
-
-@dp.message(Command("forget"))
-async def forget(m: Message):
-    if allowed(m):
-        facts.pop(m.chat.id, None)
-        save()
-        await m.answer("так, а ты кто вообще?) шучу")
-
-
-@dp.message(F.text)
-async def chat(m: Message):
-    if not allowed(m):
+@client.on(events.NewMessage(incoming=True))
+async def on_message(event):
+    # только личка и только владелец — остальным аккаунт не отвечает
+    if not event.is_private or event.sender_id != OWNER_ID:
         return
-    h = history.setdefault(m.chat.id, [])
-    h.append({"role": "user", "content": m.text})
-    st = get_state(m.chat.id)
+    chat_id = event.chat_id
+    text = (event.raw_text or "").strip()
+    if not text:
+        return
+
+    if text.startswith("/start"):
+        await event.respond("привет) наконец-то написал")
+        return
+    if text.startswith("/reset"):
+        history.pop(chat_id, None)
+        save()
+        await event.respond("ок, забыли)")
+        return
+    if text.startswith("/forget"):
+        facts.pop(chat_id, None)
+        save()
+        await event.respond("так, а ты кто вообще?) шучу")
+        return
+
+    h = history.setdefault(chat_id, [])
+    h.append({"role": "user", "content": text})
+    st = get_state(chat_id)
     if st["task"] and not st["busy"]:
         st["task"].cancel()
-    st["task"] = asyncio.create_task(respond(m.chat.id))
+    st["task"] = asyncio.create_task(respond(chat_id))
 
 
 async def health(_):
@@ -326,8 +324,9 @@ async def main():
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
-    await bot.delete_webhook(drop_pending_updates=True)
-    await dp.start_polling(bot)
+    await client.start()
+    print("USERBOT STARTED", flush=True)
+    await client.run_until_disconnected()
 
 
 if __name__ == "__main__":
