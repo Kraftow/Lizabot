@@ -12,6 +12,7 @@ import aiohttp
 from aiohttp import web
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
+from telethon.errors import AuthKeyDuplicatedError
 
 API_ID = int(os.environ["API_ID"])  # с my.telegram.org
 API_HASH = os.environ["API_HASH"]
@@ -528,14 +529,35 @@ async def main():
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
     loop = asyncio.get_running_loop()
-    try:  # при остановке аккуратно закрываем соединение с Telegram
-        loop.add_signal_handler(signal.SIGTERM, lambda: asyncio.create_task(client.disconnect()))
+
+    async def shutdown():
+        # при остановке закрываем соединение с Telegram и выходим
+        try:
+            r = client.disconnect()
+            if r is not None:
+                await r
+        except Exception as e:
+            print("DISCONNECT ERROR:", repr(e), flush=True)
+        finally:
+            os._exit(0)
+
+    try:
+        loop.add_signal_handler(signal.SIGTERM, lambda: loop.create_task(shutdown()))
     except NotImplementedError:
         pass
     if START_DELAY:
         print(f"WAITING {START_DELAY}s before connecting...", flush=True)
         await asyncio.sleep(START_DELAY)
-    await client.start()
+    try:
+        await client.start()
+    except AuthKeyDuplicatedError:
+        print(
+            "SESSION DEAD: сессию использовали с двух IP сразу. Нужна НОВАЯ SESSION_STRING "
+            "(см. инструкцию), и она должна работать только в одном месте.",
+            flush=True,
+        )
+        await asyncio.sleep(10**9)  # не перезапускаемся по кругу
+        return
     print("USERBOT STARTED", flush=True)
     try:
         await client.get_dialogs()  # подтянуть access_hash собеседника
