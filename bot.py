@@ -43,6 +43,8 @@ GIRL_LOOK = os.getenv(
     "beautiful 22 year old russian woman, long light brown wavy hair, green eyes, light freckles, "
     "natural makeup, warm friendly smile",
 )
+STT_MODEL = os.getenv("STT_MODEL", "whisper-large-v3-turbo")  # распознавание ЕГО голосовых (Groq Whisper)
+STT_LANG = os.getenv("STT_LANG", "ru")
 START_DELAY = int(os.getenv("START_DELAY", "60"))  # ждём, пока старый инстанс Render выключится
 
 PERSONA = f"""Ты — {NAME}, девушка 22 лет. Родом из Тулы, живёшь в Москве, мама с папой остались в Туле, с мамой созваниваешься по воскресеньям.
@@ -383,7 +385,10 @@ async def update_facts(chat_id: int):
 
 
 # ---------- голосовые и фото ----------
-VOICE_RE = re.compile(r"голосов|\bгс\b|голосом|скажи.{0,15}голос|хочу услышать|послушать тебя", re.I)
+VOICE_RE = re.compile(
+    r"голос|войс|\bгс\b|наговори|надиктуй|скажи.{0,15}вслух|хочу услышать|послушать тебя|запиши.{0,10}(аудио|звук)",
+    re.I,
+)
 PHOTO_RE = re.compile(
     r"селфи|фотк|фоточк|фото себя|твоё фото|твое фото|своё фото|свое фото|сфотк|как ты выглядишь|"
     r"покажись|покажи себя|скинь фото|пришли фото|кинь фото|отправь фото",
@@ -421,32 +426,70 @@ def plan_media(h: list) -> str:
     return ""
 
 
+async def tts_mp3(text: str) -> bytes:
+    """Текст -> mp3 через edge-tts (2 попытки)."""
+    import edge_tts
+
+    last = None
+    for attempt in range(2):
+        try:
+            comm = edge_tts.Communicate(text, VOICE_NAME, rate="+6%")
+            mp3 = bytearray()
+            async for chunk in comm.stream():
+                if chunk["type"] == "audio":
+                    mp3 += chunk["data"]
+            if mp3:
+                return bytes(mp3)
+            last = RuntimeError("edge-tts вернул пустое аудио")
+        except Exception as e:
+            last = e
+            print(f"TTS ERROR (try {attempt + 1}):", repr(e), flush=True)
+        await asyncio.sleep(1.5)
+    raise last
+
+
 async def make_voice(text: str):
     """Текст -> ogg/opus (голосовое). None, если не получилось."""
     try:
-        import edge_tts
-
         text = re.sub(r"[()]+", "", text)
         text = re.sub(r"\bхах+\b", "ха-ха", text, flags=re.I)
-        comm = edge_tts.Communicate(text, VOICE_NAME, rate="+6%")
-        mp3 = bytearray()
-        async for chunk in comm.stream():
-            if chunk["type"] == "audio":
-                mp3 += chunk["data"]
-        if not mp3:
-            return None
+        mp3 = await tts_mp3(text)
         import imageio_ffmpeg
 
         proc = await asyncio.create_subprocess_exec(
             imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-i", "pipe:0",
             "-c:a", "libopus", "-b:a", "32k", "-ar", "48000", "-ac", "1", "-f", "ogg", "pipe:1",
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
-        out, _ = await proc.communicate(bytes(mp3))
-        return out if out else None
+        out, err = await proc.communicate(mp3)
+        if proc.returncode != 0 or not out:
+            print("FFMPEG ERROR:", proc.returncode, err.decode(errors="ignore")[-400:], flush=True)
+            return None
+        return out
     except Exception as e:
         print("VOICE ERROR:", repr(e), flush=True)
         return None
+
+
+async def transcribe(data: bytes) -> str:
+    """Его голосовое -> текст (Groq Whisper)."""
+    form = aiohttp.FormData()
+    form.add_field("file", data, filename="voice.ogg", content_type="audio/ogg")
+    form.add_field("model", STT_MODEL)
+    form.add_field("language", STT_LANG)
+    form.add_field("response_format", "json")
+    form.add_field("temperature", "0")
+    async with aiohttp.ClientSession() as sess:
+        async with sess.post(
+            "https://api.groq.com/openai/v1/audio/transcriptions",
+            headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+            data=form,
+            timeout=aiohttp.ClientTimeout(total=60),
+        ) as r:
+            body = await r.json(content_type=None)
+            if r.status != 200:
+                raise RuntimeError(f"Groq STT {r.status}: {body}")
+    return (body.get("text") or "").strip()
 
 
 async def send_voice(chat_id: int, text: str) -> bool:
@@ -459,10 +502,15 @@ async def send_voice(chat_id: int, text: str) -> bool:
     f = io.BytesIO(data)
     f.name = "voice.ogg"
     dur = max(2, int(len(text) / 14))
-    await client.send_file(
-        peer, f, voice_note=True,
-        attributes=[DocumentAttributeAudio(duration=dur, voice=True)],
-    )
+    try:
+        await client.send_file(
+            peer, f, voice_note=True,
+            attributes=[DocumentAttributeAudio(duration=dur, voice=True)],
+        )
+    except Exception as e:
+        # например VoiceMessagesForbiddenError, если у собеседника закрыты голосовые
+        print("VOICE SEND ERROR:", repr(e), flush=True)
+        return False
     return True
 
 
@@ -648,6 +696,22 @@ async def on_message(event):
     chat_id = event.chat_id
     peers[chat_id] = await event.get_input_chat()
     text = (event.raw_text or "").strip()
+    msg = event.message
+    if not text and (msg.voice or msg.video_note or msg.audio):
+        try:
+            if (msg.file.size or 0) > 20 * 1024 * 1024:
+                await event.respond("ого, длинное, потом послушаю) напиши текстом")
+                return
+            audio = await msg.download_media(file=bytes)
+            heard = await transcribe(audio)
+        except Exception as e:
+            print("STT ERROR:", repr(e), flush=True)
+            await event.respond("блин, не расслышала, напиши текстом)")
+            return
+        if not heard:
+            await event.respond("не разобрала, что ты сказал) напиши текстом")
+            return
+        text = "[аудио] " + heard
     if not text:
         return
 
