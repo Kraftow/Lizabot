@@ -3,6 +3,7 @@ import re
 import json
 import time
 import random
+import signal
 import asyncio
 import datetime
 from zoneinfo import ZoneInfo
@@ -25,6 +26,7 @@ DELAYS = os.getenv("DELAYS", "1") == "1"  # 0 = отвечать без «зан
 PROACTIVE = os.getenv("PROACTIVE", "1") == "1"  # 0 = никогда не писать первой
 DATA_FILE = os.getenv("DATA_FILE", "data.json")
 PORT = int(os.getenv("PORT", "10000"))
+START_DELAY = int(os.getenv("START_DELAY", "60"))  # ждём, пока старый инстанс Render выключится
 
 PERSONA = f"""Ты — {NAME}, девушка 22 лет. Родом из Тулы, живёшь в Москве, мама с папой остались в Туле, с мамой созваниваешься по воскресеньям.
 Учишься на 4 курсе (графический дизайн), пары в будни днём, ненавидишь ранние. По вторникам, четвергам и субботам вечером подрабатываешь бариста в кофейне.
@@ -504,6 +506,14 @@ async def main():
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
+    loop = asyncio.get_running_loop()
+    try:  # при остановке аккуратно закрываем соединение с Telegram
+        loop.add_signal_handler(signal.SIGTERM, lambda: asyncio.create_task(client.disconnect()))
+    except NotImplementedError:
+        pass
+    if START_DELAY:
+        print(f"WAITING {START_DELAY}s before connecting...", flush=True)
+        await asyncio.sleep(START_DELAY)
     await client.start()
     print("USERBOT STARTED", flush=True)
     try:
