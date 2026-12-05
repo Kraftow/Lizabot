@@ -9,7 +9,7 @@ from aiogram.types import Message
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 GROQ_API_KEY = os.environ["GROQ_API_KEY"]
-MODEL = os.getenv("MODEL", "llama-3.3-70b-versatile")
+MODEL = os.getenv("MODEL", "llama-3.1-8b-instant")
 OWNER_ID = int(os.getenv("OWNER_ID", "0"))  # 0 = отвечать всем
 NAME = os.getenv("GIRL_NAME", "Алина")
 PORT = int(os.getenv("PORT", "10000"))
