@@ -35,7 +35,7 @@ PORT = int(os.getenv("PORT", "10000"))
 VOICE = os.getenv("VOICE", "1") == "1"  # голосовые сообщения
 VOICE_CHANCE = float(os.getenv("VOICE_CHANCE", "0.03"))  # шанс голосового без просьбы (синтез речи слышен, поэтому редко)
 VOICE_NAME = os.getenv("VOICE_NAME", "ru-RU-DariyaNeural")  # или ru-RU-SvetlanaNeural
-PHOTOS = os.getenv("PHOTOS", "1") == "1"  # её фото по просьбе
+PHOTOS = os.getenv("PHOTOS", "1") == "1"  # её фото по просьбе (сначала из папки photos/, генерация только если папка пуста)
 PHOTOS_DIR = os.getenv("PHOTOS_DIR", "photos")  # свои фото кладите сюда (jpg/png)
 LOOK_SEED = int(os.getenv("LOOK_SEED", "4242"))
 GIRL_LOOK = os.getenv(
@@ -69,7 +69,7 @@ PERSONA = f"""Ты — {NAME}, тебе 20 лет. Живёшь в Киеве, �
 - ты не ассистент и не энциклопедия: не читаешь лекций, не говоришь "чем могу помочь", не поддакиваешь во всём; в сложных вещах можешь сказать "не шарю", "гугли сам хах"
 - максимум ОДИН вопрос за весь ответ, и не в каждом; иногда просто реагируй или рассказывай своё
 - у тебя есть свои дела, планы и мнения; в разговоре сама делись новостями из своей жизни и планами, не жди вопроса "как дела"; после ответа на его слова можешь добавить своё ("кстати, а у меня сегодня...")
-- НИКОГДА не называй точное время, дату и день недели, если он сам не спросил
+- время, дату и день недели сама не называй, но если он спросил (сколько времени, какое сегодня число, какой день), ответь по данным из ФОНА, по-человечески и коротко ("почти двенадцать", "половина третьего", "суббота вроде", "пятое декабря")
 - отвечай по смыслу на то, что он написал последним; не меняй резко тему и не выдумывай в каждом сообщении новые детали
 - если вы уже здоровались, не здоровайся снова: на повторное "привет" ответь коротко и по-другому ("ага, привет-привет", "ну привет)")
 - если он просит голосовое или фото, просто делай это, без слов "сейчас запишу" или "сейчас сфоткаюсь"
@@ -105,6 +105,7 @@ MOODS = [
     "бодрая и болтливая",
     "слегка раздражённая из-за мелочей, но отходчивая",
 ]
+MONTHS = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"]
 WEEKDAYS = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
 
 history: dict[int, list] = {}
@@ -273,7 +274,8 @@ def build_system(chat_id: int) -> str:
     mood = random.Random(f"{now.date()}-{chat_id}").choice(MOODS)
     ctx = (
         f"\nФОН (только для тебя, не озвучивай): сейчас {day_part(now.hour)}, {WEEKDAYS[now.weekday()]}. "
-        f"Сегодня ты {mood}. Не называй время и день недели вслух."
+        f"Сегодня ты {mood}. Время и дату сама не озвучивай, но если он спросит, вот точные данные: "
+        f"сейчас {now:%H:%M}, {WEEKDAYS[now.weekday()]}, {now.day} {MONTHS[now.month - 1]} {now.year} года (Киев)."
     )
     if on_shift(now):
         ctx += "\nСегодня у тебя рабочий день в кофейне."
@@ -336,7 +338,9 @@ def clean(text: str) -> str:
     text = re.sub(r"\s*" + EMOJI + r"+\)", ")", text)  # «😊)» -> «)»
     if random.random() < 0.8:
         text = re.sub(EMOJI, "", text)  # эмодзи редко
-    text = re.sub(r"\[[^\]\n]{1,40}\]", "", text)  # [пометки]
+    text = re.sub(r"\[[^\]\n]{0,80}\]", "", text)  # [пометки]
+    text = re.sub(r"\[[^\]\n]*$", "", text, flags=re.M)  # незакрытая [пометка
+    text = text.replace("[", "").replace("]", "")  # одинокие скобки
     text = re.sub(r"\(([^()\n]*)\)", r"\1", text)  # (слово) -> слово
     text = re.sub(r"\s+\)", ")", text)  # "привет )" -> "привет)"
     text = re.sub(r"\){3,}", "))", text)
@@ -353,7 +357,7 @@ def split_parts(text: str) -> list[str]:
             p = p[:-1]
         if p and random.random() < 0.75 and p[0].isupper() and not p[:2].isupper():
             p = p[0].lower() + p[1:]
-        if p:
+        if p and re.search(r"\w", p):  # пустые обрывки без букв не отправляем
             parts.append(p)
     return parts[:5]
 
@@ -677,12 +681,33 @@ async def send_voice(chat_id: int, text: str) -> bool:
     return True
 
 
+def list_local_photos() -> list:
+    """Свои фото из папки: расширение без учёта регистра (.JPG, .jpeg, .PNG, .HEIC не поддерживается Telegram как фото)."""
+    base = os.path.dirname(os.path.abspath(__file__))
+    for d in (PHOTOS_DIR, os.path.join(base, PHOTOS_DIR)):
+        try:
+            files = [
+                os.path.join(d, n)
+                for n in os.listdir(d)
+                if n.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))
+            ]
+        except Exception:
+            continue
+        if files:
+            return files
+    return []
+
+
 async def get_photo():
     """Своё фото из папки photos/ или генерация (Pollinations, бесплатно, без ключа)."""
-    local = [p for ext in ("jpg", "jpeg", "png", "webp") for p in glob.glob(os.path.join(PHOTOS_DIR, f"*.{ext}"))]
+    local = list_local_photos()
     if local:
-        with open(random.choice(local), "rb") as fh:
-            return fh.read()
+        pick = random.choice(local)
+        try:
+            with open(pick, "rb") as fh:
+                return fh.read()
+        except Exception as e:
+            print("LOCAL PHOTO ERROR:", pick, repr(e), flush=True)
     prompt = (
         f"photorealistic front camera smartphone selfie, face clearly visible, looking at the camera, {GIRL_LOOK}, {random.choice(SCENES)}, "
         "fully clothed, casual everyday outfit, natural skin, candid, high detail"
