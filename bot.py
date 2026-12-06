@@ -16,7 +16,7 @@ from aiohttp import web
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon.errors import AuthKeyDuplicatedError
-from telethon.tl.types import DocumentAttributeAudio
+from telethon.tl.types import DocumentAttributeAudio, User
 
 API_ID = int(os.environ["API_ID"])  # с my.telegram.org
 API_HASH = os.environ["API_HASH"]
@@ -890,8 +890,17 @@ async def proactive_loop():
 
 @client.on(events.NewMessage(incoming=True))
 async def on_message(event):
-    # только личка
+    # только личка с настоящим человеком: не боты, не каналы/группы, не сервисные аккаунты
     if not event.is_private:
+        return
+    sender = await event.get_sender()
+    if (
+        not isinstance(sender, User)
+        or sender.bot
+        or sender.is_self
+        or sender.deleted
+        or sender.id == 777000  # служебные уведомления Telegram
+    ):
         return
     chat_id = event.chat_id
     peers[chat_id] = await event.get_input_chat()
